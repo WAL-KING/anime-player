@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Streaming</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.7/hls.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #0a0a0a; color: #fff; font-family: 'Segoe UI', sans-serif; min-height: 100vh; display: flex; flex-direction: column; align-items: center; }
+    #header { width: 100%; max-width: 900px; padding: 14px 16px 8px; }
+    #title { font-size: 1rem; font-weight: 600; color: #e0e0e0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #subtitle { font-size: 0.78rem; color: #888; margin-top: 2px; }
+    #player-wrap { width: 100%; max-width: 900px; background: #000; }
+    video { width: 100%; display: block; aspect-ratio: 16/9; background: #000; }
+    #quality-bar { width: 100%; max-width: 900px; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; }
+    .q-btn { padding: 5px 14px; border-radius: 20px; border: 1px solid #444; background: transparent; color: #ccc; font-size: 0.78rem; cursor: pointer; transition: all .15s; }
+    .q-btn:hover { background: #222; border-color: #777; }
+    .q-btn.active { background: #e63946; border-color: #e63946; color: #fff; font-weight: 600; }
+    #nav-bar { width: 100%; max-width: 900px; display: flex; gap: 10px; padding: 4px 16px 20px; }
+    .nav-btn { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #333; background: #181818; color: #ddd; font-size: 0.85rem; cursor: pointer; transition: background .15s; }
+    .nav-btn:hover { background: #252525; }
+    .nav-btn:disabled { opacity: 0.3; cursor: default; }
+    #status { font-size: 0.8rem; color: #888; padding: 6px 16px; width: 100%; max-width: 900px; }
+    #error-box { display: none; background: #1a0000; border: 1px solid #5a0000; border-radius: 8px; padding: 14px 16px; margin: 10px 16px; font-size: 0.85rem; color: #ff8080; width: calc(100% - 32px); max-width: 868px; }
+  </style>
+</head>
+<body>
+<div id="header">
+  <div id="title">Chargement…</div>
+  <div id="subtitle"></div>
+</div>
+<div id="player-wrap">
+  <video id="video" controls playsinline preload="metadata"></video>
+</div>
+<div id="quality-bar"></div>
+<div id="status"></div>
+<div id="error-box"></div>
+<div id="nav-bar">
+  <button class="nav-btn" id="btn-prev" disabled>⬅ Épisode précédent</button>
+  <button class="nav-btn" id="btn-next" disabled>Épisode suivant ➡</button>
+</div>
+
+<script>
+const p       = new URLSearchParams(location.search);
+const m3u8    = p.get("src");
+const title   = p.get("title")  || "";
+const episode = p.get("ep")     || "";
+const lang    = p.get("lang")   || "";
+const prevUrl = p.get("prev")   || "";
+const nextUrl = p.get("next")   || "";
+
+document.getElementById("title").textContent    = title || "Lecture en cours";
+document.getElementById("subtitle").textContent = [episode, lang].filter(Boolean).join(" · ");
+document.title = [title, episode].filter(Boolean).join(" — ") || "Streaming";
+
+const btnPrev = document.getElementById("btn-prev");
+const btnNext = document.getElementById("btn-next");
+if (prevUrl) { btnPrev.disabled = false; btnPrev.onclick = () => location.href = prevUrl; }
+if (nextUrl) { btnNext.disabled = false; btnNext.onclick = () => location.href = nextUrl; }
+
+const video      = document.getElementById("video");
+const statusEl   = document.getElementById("status");
+const errorBox   = document.getElementById("error-box");
+const qualityBar = document.getElementById("quality-bar");
+
+function showError(msg) { errorBox.style.display = "block"; errorBox.textContent = "❌ " + msg; }
+function setStatus(msg) { statusEl.textContent = msg; }
+
+// Proxy CORS pour les domaines qui bloquent les requêtes cross-origin
+const CORS_PROXY  = "https://corsproxy.io/?url=";
+const NEED_PROXY  = ["vmwesa.online", "sibnet.ru", "sendvid.com", "sibnet"];
+
+function needsProxy(url) { return NEED_PROXY.some(d => url.includes(d)); }
+function proxify(url)    { return needsProxy(url) ? CORS_PROXY + encodeURIComponent(url) : url; }
+
+if (!m3u8) {
+  showError("Aucun lien de streaming fourni (paramètre ?src= manquant).");
+} else if (Hls.isSupported()) {
+  const hls = new Hls({
+    startLevel: -1,
+    capLevelToPlayerSize: true,
+    xhrSetup: function(xhr, url) {
+      if (needsProxy(url)) {
+        xhr.open("GET", CORS_PROXY + encodeURIComponent(url), true);
+      }
+    }
+  });
+
+  hls.loadSource(proxify(m3u8));
+  hls.attachMedia(video);
+
+  hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
+    setStatus("");
+    buildQualityButtons(hls, data.levels);
+    video.play().catch(() => {});
+  });
+
+  hls.on(Hls.Events.ERROR, (_, data) => {
+    if (data.fatal) {
+      switch (data.type) {
+        case Hls.ErrorTypes.NETWORK_ERROR:
+          setStatus("Erreur réseau, tentative de récupération…");
+          hls.startLoad();
+          break;
+        case Hls.ErrorTypes.MEDIA_ERROR:
+          setStatus("Erreur média, tentative de récupération…");
+          hls.recoverMediaError();
+          break;
+        default:
+          showError("Erreur fatale : " + data.details);
+          hls.destroy();
+      }
+    }
+  });
+
+  function buildQualityButtons(hls, levels) {
+    qualityBar.innerHTML = "";
+    const autoBtn = document.createElement("button");
+    autoBtn.className = "q-btn active";
+    autoBtn.textContent = "Auto";
+    autoBtn.dataset.level = -1;
+    autoBtn.onclick = () => { hls.currentLevel = -1; setActive(-1); };
+    qualityBar.appendChild(autoBtn);
+
+    [...levels]
+      .map((l, i) => ({ height: l.height, bitrate: l.bitrate, index: i }))
+      .sort((a, b) => b.height - a.height)
+      .forEach(l => {
+        const btn = document.createElement("button");
+        btn.className = "q-btn";
+        btn.textContent = l.height ? l.height + "p" : Math.round(l.bitrate / 1000) + "k";
+        btn.dataset.level = l.index;
+        btn.onclick = () => { hls.currentLevel = l.index; setActive(l.index); };
+        qualityBar.appendChild(btn);
+      });
+
+    function setActive(level) {
+      qualityBar.querySelectorAll(".q-btn").forEach(b => {
+        b.classList.toggle("active", parseInt(b.dataset.level) === level);
+      });
+    }
+  }
+
+} else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+  video.src = proxify(m3u8);
+  video.addEventListener("loadedmetadata", () => video.play().catch(() => {}));
+} else {
+  showError("Ton navigateur ne supporte pas HLS. Essaie avec Chrome ou Firefox.");
+}
+</script>
+</body>
+</html>
